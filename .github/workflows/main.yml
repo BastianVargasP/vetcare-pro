@@ -1,0 +1,75 @@
+name: Despliegue Continuo a AlwaysData
+
+# ─────────────────────────────────────────────────────────────
+# 1. ¿CUÁNDO se despierta el robot?
+# ─────────────────────────────────────────────────────────────
+on:
+  push:
+    branches:
+      - main            # solo la rama main dispara un despliegue
+  workflow_dispatch:    # además, permite lanzarlo a mano desde la web
+
+# ─────────────────────────────────────────────────────────────
+# 2. Un despliegue a la vez (evita que dos pushes se pisen)
+# ─────────────────────────────────────────────────────────────
+concurrency:
+  group: despliegue-produccion
+  cancel-in-progress: false
+
+# ─────────────────────────────────────────────────────────────
+# 3. ¿QUÉ tareas realizará?
+# ─────────────────────────────────────────────────────────────
+jobs:
+  desplegar:
+    name: Desplegar VetCare Pro en producción
+    runs-on: ubuntu-latest   # el robot usará una VM Linux desechable
+
+    steps:
+
+      # ── PASO A: entrar por SSH y actualizar el servidor ──
+      - name: Actualizar código y dependencias en AlwaysData
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.ALWAYSDATA_SSH_HOST }}
+          username: ${{ secrets.ALWAYSDATA_SSH_USER }}
+          password: ${{ secrets.ALWAYSDATA_SSH_PASSWORD }}
+          port: 22
+          script_stop: true
+          script: |
+            set -e
+
+            # pnpm se instala en ~/.npm-packages y esta sesión SSH
+            # NO es interactiva, por lo que no carga tu ~/.profile.
+            # Hay que declarar el PATH explícitamente.
+            export PATH="$HOME/.npm-packages/bin:$PATH"
+
+            cd /home/bvargasp/vetcarepro
+
+            # Traer la versión exacta de main, descartando cualquier
+            # cambio local accidental en el servidor.
+            git fetch origin main
+            git reset --hard origin/main
+
+            # Red de seguridad: el logger propio necesita esta carpeta.
+            mkdir -p logs
+
+            # Instalar SOLO dependencias de producción, respetando
+            # el lockfile al pie de la letra.
+            pnpm install --prod --frozen-lockfile
+
+      # ── PASO B: reiniciar la aplicación vía API de AlwaysData ──
+      - name: Reiniciar el Site
+        run: |
+          curl --silent --show-error --fail \
+               --request POST \
+               --basic --user "${{ secrets.ALWAYSDATA_API_KEY }} account=${{ secrets.ALWAYSDATA_ACCOUNT }}:" \
+               "https://api.alwaysdata.com/v1/site/${{ secrets.ALWAYSDATA_SITE_ID }}/restart/"
+
+      # ── PASO C: comprobar que el sitio quedó vivo ──
+      - name: Verificar que el sitio responde
+        run: |
+          echo "Esperando a que la aplicación termine de arrancar..."
+          sleep 20
+          curl --fail --silent --show-error --location --max-time 30 \
+               "https://bvargasp.alwaysdata.net/" > /dev/null
+          echo "El sitio respondió correctamente."
